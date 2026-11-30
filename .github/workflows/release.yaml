@@ -259,7 +259,7 @@ jobs:
           SHA: ${{ steps.build.outputs.sha }}
         run: |
           if ! gh run watch "$RUN_ID" --exit-status --interval 30 > /dev/null; then
-            echo "::error::The release build failed. Re-run it, then run this workflow again with release_commit=$SHA."
+            echo "::error::The release build failed or was cancelled. Re-run it, then run this workflow again with release_commit=$SHA."
             exit 1
           fi
 
