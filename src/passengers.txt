@@ -1,0 +1,1 @@
+fix(entity): keep passengers when changing dimension
