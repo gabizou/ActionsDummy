@@ -141,6 +141,10 @@ jobs:
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: test / pause before requesting the build
+        if: ${{ steps.flip.outcome == 'success' }}
+        run: sleep 45
+
       # A manual run builds the branch head as it is when the run is requested, so request it now,
       # while the head is the release commit.
       - name: release / start the release build
@@ -152,6 +156,10 @@ jobs:
           after=$(gh run list --workflow deploy.yaml --limit 1 --json databaseId --jq '.[0].databaseId // 0')
           gh workflow run deploy.yaml --ref "$GITHUB_REF_NAME"
           echo "after_run=$after" >> "$GITHUB_OUTPUT"
+
+      - name: test / pause before the snapshot bump
+        if: ${{ steps.dispatch.outcome == 'success' }}
+        run: sleep 45
 
       # Bump as soon as the release build is requested, even if requesting it failed: anything
       # pushed while the branch still says <n> would publish as the release version again.
