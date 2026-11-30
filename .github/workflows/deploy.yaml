@@ -5,7 +5,7 @@
 # Set the repository variable DEMO_FAIL_BUILD to true to make builds fail, to try the release
 # workflow's resume path.
 name: Build and Deploy
-run-name: "Build ${{ github.ref_name }} (${{ github.event_name }}, no workflow_dispatch trigger)"
+run-name: "Build ${{ github.ref_name }} (${{ github.event_name }})"
 
 on:
   push:
@@ -13,6 +13,7 @@ on:
     tags-ignore: ['**']
   # The release workflow starts this itself: pushes made with a workflow's own token start nothing.
   # Sponge's real deploy.yaml needs this trigger too.
+  workflow_dispatch:
 
 jobs:
   publish:
