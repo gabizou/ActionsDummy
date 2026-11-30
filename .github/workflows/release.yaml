@@ -1,0 +1,242 @@
+# Cuts a recommended build from the api-N branch this is run on.
+#
+# The release is the commit that drops -SNAPSHOT from recommendedVersion: deploy.yaml publishes
+# it without the -RC<build> suffix, which is what SystemOfADownload marks as recommended. This
+# workflow makes that commit, bumps to the next snapshot as soon as the release build has started,
+# then, once the release build has published, tags it and creates a GitHub Release with notes.
+#
+# It never runs Gradle, so the same file works unchanged on every api-N branch and merge-ups
+# carry it forward without conflicts.
+#
+# Pushes made with the workflow's own token do not start other workflows, so this starts
+# deploy.yaml itself through workflow_dispatch, which deploy.yaml must list as a trigger.
+name: Release recommended build
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only work out the version and notes; push nothing"
+        type: boolean
+        default: true
+      release_commit:
+        description: "Resume: an already pushed release commit to wait on, tag and release (skips the version commits)"
+        type: string
+        default: ""
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: write-all
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # Covers waiting for deploy.yaml: build, integration tests and publishing
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: setup / checkout
+        uses: "actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11" # v4.1.1
+        with:
+          # Full history and tags: the notes are every commit no earlier release tag contains
+          fetch-depth: 0
+          # SpongeAPI's version is part of the tag name
+          submodules: true
+
+      - name: setup / git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: plan
+        id: plan
+        env:
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          prop() { git show "$1:$2" | tr -d '\r' | sed -n "s/^$3=//p"; }
+
+          branch="$GITHUB_REF_NAME"
+          [[ "$branch" =~ ^api-[0-9]+$ ]] || fail "Run this from an api-N branch, not '$branch'"
+
+          if [[ -n "$RELEASE_COMMIT" ]]; then
+            sha=$(git rev-parse --verify "${RELEASE_COMMIT}^{commit}") || fail "No commit '$RELEASE_COMMIT'"
+            git merge-base --is-ancestor "$sha" HEAD || fail "$sha is not on $branch"
+            k=$(prop "$sha" gradle.properties recommendedVersion)
+            [[ "$k" =~ ^[0-9]+$ ]] || fail "recommendedVersion at $sha is '$k', not a release value"
+          else
+            sha=$(git rev-parse HEAD)
+            current=$(prop HEAD gradle.properties recommendedVersion)
+            [[ "$current" =~ ^([0-9]+)-SNAPSHOT$ ]] || fail "recommendedVersion is '$current', expected <n>-SNAPSHOT"
+            k="${BASH_REMATCH[1]}"
+          fi
+
+          # SpongeAPI is a submodule in Sponge; read its version at the commit the release pins
+          read -r _ api_type api_sha _ < <(git ls-tree "$sha" SpongeAPI)
+          if [[ "$api_type" == commit ]]; then
+            api=$(git -C SpongeAPI show "$api_sha:gradle.properties" | tr -d '\r' | sed -n 's/^version=//p')
+          else
+            api=$(prop "$sha" SpongeAPI/gradle.properties version)
+          fi
+          [[ -n "$api" ]] || fail "Could not read SpongeAPI's version at $sha"
+
+          # Same rule as SpongeImplementationExtension#generateApiReleasedVersion: a SNAPSHOT API
+          # releases against the previous minor, so 12.1.0-SNAPSHOT gives 12.0.
+          IFS=. read -r major minor _ <<< "${api%-SNAPSHOT}"
+          minor="${minor:-0}"
+          if [[ "$api" == *-SNAPSHOT ]]; then minor=$(( minor > 0 ? minor - 1 : 0 )); fi
+          tag="v${major}.${minor}.${k}"
+          mc=$(prop "$sha" gradle.properties minecraftVersion)
+
+          if git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then fail "$tag already exists"; fi
+
+          {
+            echo "sha=$sha"
+            echo "k=$k"
+            echo "next=$((k + 1))"
+            echo "tag=$tag"
+            echo "mc=$mc"
+            echo "version=${mc}-${major}.${minor}.${k}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag (${mc}-${major}.${minor}.${k}) from $branch at $sha"
+
+      - name: check / branch head built cleanly
+        if: ${{ inputs.release_commit == '' }}
+        run: |
+          conclusion=$(gh run list --workflow deploy.yaml --commit "$GITHUB_SHA" --limit 1 \
+            --json conclusion --jq '.[0].conclusion // ""')
+          if [[ "$conclusion" != success ]]; then
+            echo "::error::deploy.yaml on $GITHUB_SHA is '${conclusion:-not run}'. Release from a commit that built and published cleanly."
+            exit 1
+          fi
+
+      - name: release notes
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          MC: ${{ steps.plan.outputs.mc }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          bash scripts/release-notes.sh "${{ steps.plan.outputs.sha }}" > "$RUNNER_TEMP/notes.md"
+          {
+            echo "# $TAG: Minecraft $MC ($VERSION)"
+            echo
+            cat "$RUNNER_TEMP/notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: release / commit release version
+        id: flip
+        if: ${{ !inputs.dry_run && inputs.release_commit == '' }}
+        env:
+          K: ${{ steps.plan.outputs.k }}
+        run: |
+          sed -i "s/^recommendedVersion=.*/recommendedVersion=${K}/" gradle.properties
+          git add gradle.properties
+          git commit -m "chore(release): New recommended version"
+          # Fails if the branch moved since this run started; re-run from the new head
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: release / start the release build
+        id: build
+        if: ${{ !inputs.dry_run }}
+        env:
+          FLIP_SHA: ${{ steps.flip.outputs.sha }}
+          RESUME_SHA: ${{ steps.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$FLIP_SHA" ]]; then
+            sha="$FLIP_SHA"
+            since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            gh workflow run deploy.yaml --ref "$GITHUB_REF_NAME"
+            query=(--event workflow_dispatch --branch "$GITHUB_REF_NAME")
+            # Runs list newest first: ours is the oldest one created since the dispatch
+            pick=last
+          else
+            # Resume: the release build already ran (or was re-run) for this commit
+            sha="$RESUME_SHA"
+            since=""
+            query=(--commit "$sha")
+            pick=first
+          fi
+          run=""
+          for _ in $(seq 1 30); do
+            run=$(gh run list --workflow deploy.yaml "${query[@]}" --limit 10 --json databaseId,headSha,createdAt \
+              --jq "[.[] | select(.createdAt >= \"$since\")] | $pick // empty | \"\(.databaseId) \(.headSha)\"")
+            [[ -n "$run" ]] && break
+            sleep 10
+          done
+          if [[ -z "$run" ]]; then
+            echo "::error::No deploy.yaml run found for $sha. Does deploy.yaml list workflow_dispatch as a trigger?"
+            exit 1
+          fi
+          read -r run_id run_sha <<< "$run"
+          if [[ "$run_sha" != "$sha" ]]; then
+            echo "::error::The build started on $run_sha, not the release commit $sha: someone pushed in between. Re-run with release_commit=$sha once you have built it."
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Release build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+
+      # Bump right away rather than after publishing: the release build is already pinned to its
+      # commit, and anything pushed while the branch still says <n> would publish as the release
+      # version again.
+      - name: release / commit next snapshot version
+        if: ${{ !inputs.dry_run && inputs.release_commit == '' }}
+        env:
+          K: ${{ steps.plan.outputs.k }}
+          NEXT: ${{ steps.plan.outputs.next }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            git fetch -q origin "$GITHUB_REF_NAME"
+            git checkout -q -B release-bump FETCH_HEAD
+            current=$(tr -d '\r' < gradle.properties | sed -n 's/^recommendedVersion=//p')
+            if [[ "$current" != "$K" ]]; then
+              echo "::error::recommendedVersion on $GITHUB_REF_NAME is now '$current', expected '$K'. Bump it by hand."
+              exit 1
+            fi
+            sed -i "s/^recommendedVersion=.*/recommendedVersion=${NEXT}-SNAPSHOT/" gradle.properties
+            git add gradle.properties
+            git commit -q -m "chore: Prepare towards next recommended version"
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              # A push by this token starts no build, so start the snapshot build like a normal push would
+              gh workflow run deploy.yaml --ref "$GITHUB_REF_NAME"
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt), retrying on the new head"
+          done
+          echo "::error::Could not push the snapshot bump; set recommendedVersion=${NEXT}-SNAPSHOT by hand."
+          exit 1
+
+      - name: release / wait for the release build to publish
+        if: ${{ !inputs.dry_run }}
+        env:
+          RUN_ID: ${{ steps.build.outputs.run_id }}
+          SHA: ${{ steps.build.outputs.sha }}
+        run: |
+          if ! gh run watch "$RUN_ID" --exit-status --interval 30 > /dev/null; then
+            echo "::error::The release build failed. Re-run it, then run this workflow again with release_commit=$SHA."
+            exit 1
+          fi
+
+      - name: release / tag and GitHub Release
+        if: ${{ !inputs.dry_run }}
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          MC: ${{ steps.plan.outputs.mc }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          git tag -a "$TAG" -m "Sponge $VERSION (Minecraft $MC)" "$SHA"
+          git push origin "refs/tags/$TAG"
+          # Older api branches still get releases; only the highest version is "Latest"
+          latest=false
+          [[ "$(git tag -l 'v[0-9]*' --sort=-v:refname | head -1)" == "$TAG" ]] && latest=true
+          gh release create "$TAG" --verify-tag --latest="$latest" \
+            --title "$TAG: Minecraft $MC" --notes-file "$RUNNER_TEMP/notes.md"
