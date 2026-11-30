@@ -64,7 +64,7 @@ jobs:
           [[ "$branch" =~ ^api-[0-9]+$ ]] || fail "Run this from an api-N branch, not '$branch'"
 
           if [[ -n "$RELEASE_COMMIT" ]]; then
-            sha=$(git rev-parse --verify "${RELEASE_COMMIT}^{commit}") || fail "No commit '$RELEASE_COMMIT'"
+            sha=$(git rev-parse -q --verify "${RELEASE_COMMIT}^{commit}") || fail "No commit '$RELEASE_COMMIT'"
             git merge-base --is-ancestor "$sha" HEAD || fail "$sha is not on $branch"
             k=$(prop "$sha" gradle.properties recommendedVersion)
             [[ "$k" =~ ^[0-9]+$ ]] || fail "recommendedVersion at $sha is '$k', not a release value"
@@ -76,11 +76,11 @@ jobs:
           fi
 
           # SpongeAPI is a submodule in Sponge; read its version at the commit the release pins
-          read -r _ api_type api_sha _ < <(git ls-tree "$sha" SpongeAPI)
-          if [[ "$api_type" == commit ]]; then
+          read -r _ api_type api_sha _ < <(git ls-tree "$sha" SpongeAPI) || true
+          if [[ "${api_type:-}" == commit ]]; then
             api=$(git -C SpongeAPI show "$api_sha:gradle.properties" | tr -d '\r' | sed -n 's/^version=//p')
           else
-            api=$(prop "$sha" SpongeAPI/gradle.properties version)
+            api=$(prop "$sha" SpongeAPI/gradle.properties version 2> /dev/null || true)
           fi
           [[ -n "$api" ]] || fail "Could not read SpongeAPI's version at $sha"
 
@@ -107,10 +107,20 @@ jobs:
       - name: check / branch head built cleanly
         if: ${{ inputs.release_commit == '' }}
         run: |
-          conclusion=$(gh run list --workflow deploy.yaml --commit "$GITHUB_SHA" --limit 1 \
-            --json conclusion --jq '.[0].conclusion // ""')
-          if [[ "$conclusion" != success ]]; then
-            echo "::error::deploy.yaml on $GITHUB_SHA is '${conclusion:-not run}'. Release from a commit that built and published cleanly."
+          result=$(gh run list --workflow deploy.yaml --commit "$GITHUB_SHA" --limit 1 --json status,conclusion \
+            --jq 'if length == 0 then "none" elif .[0].status != "completed" then "running" else .[0].conclusion end')
+          case "$result" in
+            success) ;;
+            none) echo "::error::deploy.yaml has not built $GITHUB_SHA. Push or start a build of it first."; exit 1 ;;
+            running) echo "::error::deploy.yaml is still building $GITHUB_SHA. Run this again once it has finished."; exit 1 ;;
+            *) echo "::error::deploy.yaml on $GITHUB_SHA is '$result'. Release from a commit that built and published cleanly."; exit 1 ;;
+          esac
+
+      - name: check / deploy.yaml can be started by this workflow
+        if: ${{ inputs.release_commit == '' }}
+        run: |
+          if ! grep -v '^[[:space:]]*#' .github/workflows/deploy.yaml | grep -q 'workflow_dispatch'; then
+            echo "::error::deploy.yaml has no workflow_dispatch trigger, so this workflow could not start the release build. Add 'workflow_dispatch:' under its 'on:'."
             exit 1
           fi
 
@@ -150,11 +160,16 @@ jobs:
       - name: release / start the release build
         id: dispatch
         if: ${{ steps.flip.outcome == 'success' }}
+        env:
+          K: ${{ steps.plan.outputs.k }}
         run: |
           set -euo pipefail
           # Run ids only grow: the release build is the first manual run after this one
           after=$(gh run list --workflow deploy.yaml --limit 1 --json databaseId --jq '.[0].databaseId // 0')
-          gh workflow run deploy.yaml --ref "$GITHUB_REF_NAME"
+          if ! gh workflow run deploy.yaml --ref "$GITHUB_REF_NAME"; then
+            echo "::error::Could not start deploy.yaml, so the release commit was not built and nothing was tagged. Release number $K is skipped: fix the cause, then run this workflow again for the next one."
+            exit 1
+          fi
           echo "after_run=$after" >> "$GITHUB_OUTPUT"
 
       - name: test / pause before the snapshot bump
@@ -182,14 +197,16 @@ jobs:
             sed -i "s/^recommendedVersion=.*/recommendedVersion=${NEXT}-SNAPSHOT/" gradle.properties
             git add gradle.properties
             git commit -q -m "chore: Prepare towards next recommended version"
+            sleep 40  # test only: room for a push to land before the bump pushes
             if git push origin "HEAD:${GITHUB_REF_NAME}"; then
               # A push by this token starts no build, so start the snapshot build like a normal push would
-              gh workflow run deploy.yaml --ref "$GITHUB_REF_NAME"
+              gh workflow run deploy.yaml --ref "$GITHUB_REF_NAME" \
+                || echo "::warning::Could not start the snapshot build of $GITHUB_REF_NAME; the next push will build it."
               exit 0
             fi
             echo "Push rejected (attempt $attempt), retrying on the new head"
           done
-          echo "::error::Could not push the snapshot bump; set recommendedVersion=${NEXT}-SNAPSHOT by hand."
+          echo "::error::Could not push the snapshot bump after 3 attempts; set recommendedVersion=${NEXT}-SNAPSHOT by hand."
           exit 1
 
       - name: release / find the release build
@@ -206,11 +223,13 @@ jobs:
             sha="$FLIP_SHA"
             query=(--event workflow_dispatch --branch "$GITHUB_REF_NAME")
             pick="[.[] | select(.databaseId > $AFTER_RUN)] | sort_by(.databaseId) | first"
+            missing="The release build of $sha did not show up within 5 minutes. Check deploy.yaml's runs; nothing was tagged."
           else
             # Resume: the newest build of the release commit, which may be a re-run
             sha="$RESUME_SHA"
             query=(--commit "$sha")
             pick="sort_by(.databaseId) | last"
+            missing="deploy.yaml never built $sha. A manual run only builds a branch head, so this commit can no longer be built: release the next version instead."
           fi
           run=""
           for _ in $(seq 1 30); do
@@ -220,7 +239,7 @@ jobs:
             sleep 10
           done
           if [[ -z "$run" ]]; then
-            echo "::error::No deploy.yaml run found for $sha. Does deploy.yaml list workflow_dispatch as a trigger?"
+            echo "::error::$missing"
             exit 1
           fi
           read -r run_id run_sha <<< "$run"
@@ -228,12 +247,12 @@ jobs:
             # Someone pushed in the seconds between the release commit and requesting its build. If
             # their commit still says <n>, it is what gets published as the release, so release it.
             git fetch -q origin "$GITHUB_REF_NAME"
-            run_k=$(git show "$run_sha:gradle.properties" | tr -d '\r' | sed -n 's/^recommendedVersion=//p')
-            if git merge-base --is-ancestor "$sha" "$run_sha" && [[ "$run_k" == "$K" ]]; then
+            run_k=$(git show "$run_sha:gradle.properties" 2> /dev/null | tr -d '\r' | sed -n 's/^recommendedVersion=//p')
+            if git merge-base --is-ancestor "$sha" "$run_sha" 2> /dev/null && [[ "$run_k" == "$K" ]]; then
               echo "::warning::A commit landed before the release build started, so the build is of $run_sha. Releasing that commit instead of $sha."
               sha="$run_sha"
             else
-              echo "::error::The release build started on $run_sha, which is not a release commit for $K. Nothing was tagged."
+              echo "::error::The release build started on $run_sha, which is not a release commit for $K, so nothing was tagged. Release number $K is skipped: run this workflow again for the next one."
               exit 1
             fi
           fi
@@ -264,11 +283,18 @@ jobs:
           set -euo pipefail
           # Notes for the commit that was actually built, which can differ from the planned one
           git fetch -q origin "$GITHUB_REF_NAME"
-          bash scripts/release-notes.sh "$SHA" > "$RUNNER_TEMP/notes.md"
+          # GitHub limits a release's notes to 125,000 characters
+          bash scripts/release-notes.sh "$SHA" 125000 > "$RUNNER_TEMP/notes.md"
           git tag -a "$TAG" -m "Sponge $VERSION (Minecraft $MC)" "$SHA"
-          git push origin "refs/tags/$TAG"
+          if ! git push origin "refs/tags/$TAG"; then
+            echo "::error::Could not push $TAG; someone may have created it meanwhile. The release build of $SHA did publish: check where $TAG points, then create the GitHub Release by hand."
+            exit 1
+          fi
           # Older api branches still get releases; only the highest version is "Latest"
           latest=false
           [[ "$(git tag -l 'v[0-9]*' --sort=-v:refname | head -1)" == "$TAG" ]] && latest=true
-          gh release create "$TAG" --verify-tag --latest="$latest" \
-            --title "$TAG: Minecraft $MC" --notes-file "$RUNNER_TEMP/notes.md"
+          if ! gh release create "$TAG" --verify-tag --latest="$latest" \
+            --title "$TAG: Minecraft $MC" --notes-file "$RUNNER_TEMP/notes.md"; then
+            echo "::error::$TAG is pushed, but creating its GitHub Release failed. Create it by hand from the tag."
+            exit 1
+          fi
