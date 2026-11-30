@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
 # Prints Markdown release notes for a release at <ref> (default HEAD).
 #
-# A release ships every commit reachable from <ref> that no earlier release tag
-# already contains. Excluding *all* earlier tags, rather than diffing against one
-# "previous" tag, keeps this right across merge-ups: commits merged up from a lower
-# api-N branch are listed only if no release on any branch has shipped them yet.
+# A release ships every commit reachable from <ref> that no earlier release in its
+# history already contains. Excluding every such release, rather than diffing against
+# one "previous" tag, keeps this right across merge-ups: a release merged up from a
+# lower api-N branch is in the history, so what it shipped is not listed again. A
+# release on another branch that is not in the history does not count: a fix shipped
+# for another Minecraft version is still new to this one.
 #
-# Usage: release-notes.sh [ref]
+# Usage: release-notes.sh [ref] [max characters]
 set -euo pipefail
 
 ref="${1:-HEAD}"
+max_chars="${2:-0}"
 repo_url="https://github.com/${GITHUB_REPOSITORY:-SpongePowered/Sponge}"
 head=$(git rev-parse --verify "${ref}^{commit}")
 
-# Earlier releases: every v<digit>* tag, minus any tag on the commit being released.
+# Earlier releases: every v<digit>* tag in the history, minus any tag on the commit being released.
 mapfile -t on_head < <(git tag --points-at "$head" -l 'v[0-9]*')
-mapfile -t earlier < <(git tag -l 'v[0-9]*' | grep -vxF -f <(printf '%s\n' "${on_head[@]}" "") || true)
+mapfile -t earlier < <(git tag --merged "$head" -l 'v[0-9]*' | grep -vxF -f <(printf '%s\n' "${on_head[@]}" "") || true)
 
 minecraft=() features=() fixes=() perf=() other=() internal=()
 mc_skipped=0
@@ -64,9 +67,22 @@ if (( ${#minecraft[@]} + ${#features[@]} + ${#fixes[@]} + ${#perf[@]} + ${#other
 fi
 
 (( mc_skipped > 0 )) && minecraft+=("- _${mc_skipped} earlier Minecraft version updates in this range not listed_")
-section "Minecraft" "${minecraft[@]}"
-section "Features" "${features[@]}"
-section "Bug fixes" "${fixes[@]}"
-section "Performance" "${perf[@]}"
-section "Other changes" "${other[@]}"
-section "Internal" "${internal[@]}"
+all_sections() {
+    section "Minecraft" "${minecraft[@]}"
+    section "Features" "${features[@]}"
+    section "Bug fixes" "${fixes[@]}"
+    section "Performance" "${perf[@]}"
+    section "Other changes" "${other[@]}"
+    section "Internal" "${internal[@]}"
+}
+
+if (( max_chars > 0 )); then
+    # Keep whole lines within the limit, leaving room for the closing line
+    all_sections | awk -v max="$((max_chars - 200))" '
+        { n += length($0) + 1 }
+        n <= max { print; next }
+        /^- / { cut++ }
+        END { if (cut) printf "\n_%d more changes are not listed, to stay within the length limit for release notes._\n", cut }'
+else
+    all_sections
+fi
