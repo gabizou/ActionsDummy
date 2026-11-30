@@ -276,7 +276,9 @@ jobs:
           git fetch -q origin "$GITHUB_REF_NAME"
           # GitHub limits a release's notes to 125,000 characters
           bash scripts/release-notes.sh "$SHA" 125000 > "$RUNNER_TEMP/notes.md"
-          git tag -a "$TAG" -m "Sponge $VERSION (Minecraft $MC)" "$SHA"
+          # -f because the fetch above can bring along someone else's tag of this name; the push below
+          # still refuses to replace a tag that already exists on GitHub
+          git tag -f -a "$TAG" -m "Sponge $VERSION (Minecraft $MC)" "$SHA"
           if ! git push origin "refs/tags/$TAG"; then
             echo "::error::Could not push $TAG; someone may have created it meanwhile. The release build of $SHA did publish: check where $TAG points, then create the GitHub Release by hand."
             exit 1
