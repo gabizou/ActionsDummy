@@ -211,7 +211,7 @@ jobs:
 
       - name: release / find the release build
         id: build
-        if: ${{ !inputs.dry_run && !cancelled() && (inputs.release_commit != '' || steps.dispatch.outcome == 'success') }}
+        if: ${{ !inputs.dry_run && !cancelled() && steps.plan.outcome == 'success' && (inputs.release_commit != '' || steps.dispatch.outcome == 'success') }}
         env:
           FLIP_SHA: ${{ steps.flip.outputs.sha }}
           AFTER_RUN: ${{ steps.dispatch.outputs.after_run }}
