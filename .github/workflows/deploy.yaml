@@ -1,0 +1,61 @@
+# Stand-in for Sponge's deploy.yaml. It works out the version the same way Sponge's build does
+# (SpongeImplementationExtension#generatePlatformBuildVersionString), waits a minute in place of
+# the build and integration tests, then "publishes" by writing the version to the run summary.
+#
+# Set the repository variable DEMO_FAIL_BUILD to true to make builds fail, to try the release
+# workflow's resume path.
+name: Build and Deploy
+run-name: "Build ${{ github.ref_name }} (${{ github.event_name }})"
+
+on:
+  push:
+    branches: ['api-*']
+    tags-ignore: ['**']
+  # The release workflow starts this itself: pushes made with a workflow's own token start nothing.
+  # Sponge's real deploy.yaml needs this trigger too.
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: "actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11" # v4.1.1
+
+      - name: version
+        id: version
+        run: |
+          prop() { tr -d '\r' < "$1" | sed -n "s/^$2=//p"; }
+          impl=$(prop gradle.properties recommendedVersion)
+          api=$(prop SpongeAPI/gradle.properties version)
+          mc=$(prop gradle.properties minecraftVersion)
+          IFS=. read -r major minor _ <<< "${api%-SNAPSHOT}"
+          minor="${minor:-0}"
+          if [[ "$api" == *-SNAPSHOT ]]; then minor=$(( minor > 0 ? minor - 1 : 0 )); fi
+          if [[ "$impl" == *-SNAPSHOT ]]; then
+            version="${mc}-${major}.${minor}.${impl%-SNAPSHOT}-RC${GITHUB_RUN_NUMBER}"
+            kind="release candidate"
+          else
+            version="${mc}-${major}.${minor}.${impl}"
+            kind="recommended release"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          echo "Building $version ($kind) at $GITHUB_SHA"
+
+      - name: build and test (stand-in)
+        env:
+          FAIL: ${{ vars.DEMO_FAIL_BUILD }}
+        run: |
+          sleep 60
+          if [[ "$FAIL" == true ]]; then
+            echo "::error::DEMO_FAIL_BUILD is true, so this build fails"
+            exit 1
+          fi
+
+      - name: publish (stand-in)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          KIND: ${{ steps.version.outputs.kind }}
+        run: |
+          echo "### Published spongevanilla $VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "$KIND, built from \`$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
