@@ -1,0 +1,1 @@
+feat(command): let a command end at a plain flag
