@@ -2,8 +2,8 @@
 #
 # The release is the commit that drops -SNAPSHOT from recommendedVersion: deploy.yaml publishes
 # it without the -RC<build> suffix, which is what SystemOfADownload marks as recommended. This
-# workflow makes that commit, bumps to the next snapshot as soon as the release build has started,
-# then, once the release build has published, tags it and creates a GitHub Release with notes.
+# workflow makes that commit, starts its build, bumps to the next snapshot straight away, then,
+# once the release build has published, tags it and creates a GitHub Release with notes.
 #
 # It never runs Gradle, so the same file works unchanged on every api-N branch and merge-ups
 # carry it forward without conflicts.
@@ -120,11 +120,10 @@ jobs:
           MC: ${{ steps.plan.outputs.mc }}
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
-          bash scripts/release-notes.sh "${{ steps.plan.outputs.sha }}" > "$RUNNER_TEMP/notes.md"
           {
             echo "# $TAG: Minecraft $MC ($VERSION)"
             echo
-            cat "$RUNNER_TEMP/notes.md"
+            bash scripts/release-notes.sh "${{ steps.plan.outputs.sha }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: release / commit release version
@@ -135,58 +134,30 @@ jobs:
         run: |
           sed -i "s/^recommendedVersion=.*/recommendedVersion=${K}/" gradle.properties
           git add gradle.properties
-          git commit -m "chore(release): New recommended version"
-          # Fails if the branch moved since this run started; re-run from the new head
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          git commit -q -m "chore(release): New recommended version"
+          if ! git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            echo "::error::${GITHUB_REF_NAME} moved since this run started, so nothing was pushed. Run the workflow again from the new head."
+            exit 1
+          fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      # A manual run builds the branch head as it is when the run is requested, so request it now,
+      # while the head is the release commit.
       - name: release / start the release build
-        id: build
-        if: ${{ !inputs.dry_run }}
-        env:
-          FLIP_SHA: ${{ steps.flip.outputs.sha }}
-          RESUME_SHA: ${{ steps.plan.outputs.sha }}
+        id: dispatch
+        if: ${{ steps.flip.outcome == 'success' }}
         run: |
           set -euo pipefail
-          if [[ -n "$FLIP_SHA" ]]; then
-            sha="$FLIP_SHA"
-            since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-            gh workflow run deploy.yaml --ref "$GITHUB_REF_NAME"
-            query=(--event workflow_dispatch --branch "$GITHUB_REF_NAME")
-            # Runs list newest first: ours is the oldest one created since the dispatch
-            pick=last
-          else
-            # Resume: the release build already ran (or was re-run) for this commit
-            sha="$RESUME_SHA"
-            since=""
-            query=(--commit "$sha")
-            pick=first
-          fi
-          run=""
-          for _ in $(seq 1 30); do
-            run=$(gh run list --workflow deploy.yaml "${query[@]}" --limit 10 --json databaseId,headSha,createdAt \
-              --jq "[.[] | select(.createdAt >= \"$since\")] | $pick // empty | \"\(.databaseId) \(.headSha)\"")
-            [[ -n "$run" ]] && break
-            sleep 10
-          done
-          if [[ -z "$run" ]]; then
-            echo "::error::No deploy.yaml run found for $sha. Does deploy.yaml list workflow_dispatch as a trigger?"
-            exit 1
-          fi
-          read -r run_id run_sha <<< "$run"
-          if [[ "$run_sha" != "$sha" ]]; then
-            echo "::error::The build started on $run_sha, not the release commit $sha: someone pushed in between. Re-run with release_commit=$sha once you have built it."
-            exit 1
-          fi
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Release build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          # Run ids only grow: the release build is the first manual run after this one
+          after=$(gh run list --workflow deploy.yaml --limit 1 --json databaseId --jq '.[0].databaseId // 0')
+          gh workflow run deploy.yaml --ref "$GITHUB_REF_NAME"
+          echo "after_run=$after" >> "$GITHUB_OUTPUT"
 
-      # Bump right away rather than after publishing: the release build is already pinned to its
-      # commit, and anything pushed while the branch still says <n> would publish as the release
-      # version again.
+      # Bump as soon as the release build is requested, even if requesting it failed: anything
+      # pushed while the branch still says <n> would publish as the release version again.
       - name: release / commit next snapshot version
-        if: ${{ !inputs.dry_run && inputs.release_commit == '' }}
+        id: bump
+        if: ${{ !cancelled() && steps.flip.outcome == 'success' }}
         env:
           K: ${{ steps.plan.outputs.k }}
           NEXT: ${{ steps.plan.outputs.next }}
@@ -197,7 +168,7 @@ jobs:
             git checkout -q -B release-bump FETCH_HEAD
             current=$(tr -d '\r' < gradle.properties | sed -n 's/^recommendedVersion=//p')
             if [[ "$current" != "$K" ]]; then
-              echo "::error::recommendedVersion on $GITHUB_REF_NAME is now '$current', expected '$K'. Bump it by hand."
+              echo "::error::recommendedVersion on $GITHUB_REF_NAME is now '$current', expected '$K', so the snapshot bump was not made. Set it to ${NEXT}-SNAPSHOT by hand if that is wrong."
               exit 1
             fi
             sed -i "s/^recommendedVersion=.*/recommendedVersion=${NEXT}-SNAPSHOT/" gradle.properties
@@ -213,8 +184,58 @@ jobs:
           echo "::error::Could not push the snapshot bump; set recommendedVersion=${NEXT}-SNAPSHOT by hand."
           exit 1
 
+      - name: release / find the release build
+        id: build
+        if: ${{ !inputs.dry_run && !cancelled() && (inputs.release_commit != '' || steps.dispatch.outcome == 'success') }}
+        env:
+          FLIP_SHA: ${{ steps.flip.outputs.sha }}
+          AFTER_RUN: ${{ steps.dispatch.outputs.after_run }}
+          RESUME_SHA: ${{ steps.plan.outputs.sha }}
+          K: ${{ steps.plan.outputs.k }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$FLIP_SHA" ]]; then
+            sha="$FLIP_SHA"
+            query=(--event workflow_dispatch --branch "$GITHUB_REF_NAME")
+            pick="[.[] | select(.databaseId > $AFTER_RUN)] | sort_by(.databaseId) | first"
+          else
+            # Resume: the newest build of the release commit, which may be a re-run
+            sha="$RESUME_SHA"
+            query=(--commit "$sha")
+            pick="sort_by(.databaseId) | last"
+          fi
+          run=""
+          for _ in $(seq 1 30); do
+            run=$(gh run list --workflow deploy.yaml "${query[@]}" --limit 20 --json databaseId,headSha \
+              --jq "$pick // empty | \"\(.databaseId) \(.headSha)\"")
+            [[ -n "$run" ]] && break
+            sleep 10
+          done
+          if [[ -z "$run" ]]; then
+            echo "::error::No deploy.yaml run found for $sha. Does deploy.yaml list workflow_dispatch as a trigger?"
+            exit 1
+          fi
+          read -r run_id run_sha <<< "$run"
+          if [[ "$run_sha" != "$sha" ]]; then
+            # Someone pushed in the seconds between the release commit and requesting its build. If
+            # their commit still says <n>, it is what gets published as the release, so release it.
+            git fetch -q origin "$GITHUB_REF_NAME"
+            run_k=$(git show "$run_sha:gradle.properties" | tr -d '\r' | sed -n 's/^recommendedVersion=//p')
+            if git merge-base --is-ancestor "$sha" "$run_sha" && [[ "$run_k" == "$K" ]]; then
+              echo "::warning::A commit landed before the release build started, so the build is of $run_sha. Releasing that commit instead of $sha."
+              sha="$run_sha"
+            else
+              echo "::error::The release build started on $run_sha, which is not a release commit for $K. Nothing was tagged."
+              exit 1
+            fi
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Release build of $sha: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+
       - name: release / wait for the release build to publish
-        if: ${{ !inputs.dry_run }}
+        id: wait
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           RUN_ID: ${{ steps.build.outputs.run_id }}
           SHA: ${{ steps.build.outputs.sha }}
@@ -225,7 +246,7 @@ jobs:
           fi
 
       - name: release / tag and GitHub Release
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !cancelled() && steps.wait.outcome == 'success' }}
         env:
           SHA: ${{ steps.build.outputs.sha }}
           TAG: ${{ steps.plan.outputs.tag }}
@@ -233,6 +254,9 @@ jobs:
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
           set -euo pipefail
+          # Notes for the commit that was actually built, which can differ from the planned one
+          git fetch -q origin "$GITHUB_REF_NAME"
+          bash scripts/release-notes.sh "$SHA" > "$RUNNER_TEMP/notes.md"
           git tag -a "$TAG" -m "Sponge $VERSION (Minecraft $MC)" "$SHA"
           git push origin "refs/tags/$TAG"
           # Older api branches still get releases; only the highest version is "Latest"
