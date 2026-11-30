@@ -58,6 +58,11 @@ section() {
     printf '\n'
 }
 
+if (( ${#minecraft[@]} + ${#features[@]} + ${#fixes[@]} + ${#perf[@]} + ${#other[@]} + ${#internal[@]} == 0 )); then
+    echo "No changes since the previous release besides the version."
+    exit 0
+fi
+
 (( mc_skipped > 0 )) && minecraft+=("- _${mc_skipped} earlier Minecraft version updates in this range not listed_")
 section "Minecraft" "${minecraft[@]}"
 section "Features" "${features[@]}"
