@@ -1,0 +1,1 @@
+fix(inventory): keep slot order when sorting
