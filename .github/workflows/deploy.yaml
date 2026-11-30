@@ -5,7 +5,7 @@
 # Set the repository variable DEMO_FAIL_BUILD to true to make builds fail, to try the release
 # workflow's resume path.
 name: Build and Deploy
-run-name: "Build ${{ github.ref_name }} (${{ github.event_name }})"
+run-name: "Build ${{ github.ref_name }} (${{ github.event_name }}, no workflow_dispatch trigger)"
 
 on:
   push:
