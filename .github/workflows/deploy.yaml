@@ -13,7 +13,6 @@ on:
     tags-ignore: ['**']
   # The release workflow starts this itself: pushes made with a workflow's own token start nothing.
   # Sponge's real deploy.yaml needs this trigger too.
-  workflow_dispatch:
 
 jobs:
   publish:
