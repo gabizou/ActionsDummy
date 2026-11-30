@@ -183,7 +183,7 @@ jobs:
             git checkout -q -B release-bump FETCH_HEAD
             current=$(tr -d '\r' < gradle.properties | sed -n 's/^recommendedVersion=//p')
             if [[ "$current" != "$K" ]]; then
-              echo "::error::recommendedVersion on $GITHUB_REF_NAME is now '$current', expected '$K', so the snapshot bump was not made. Set it to ${NEXT}-SNAPSHOT by hand if that is wrong."
+              echo "::error::recommendedVersion on $GITHUB_REF_NAME is now '$current', not '$K', so the snapshot bump was not made. If version $K gets released, $GITHUB_REF_NAME should say ${NEXT}-SNAPSHOT."
               exit 1
             fi
             sed -i "s/^recommendedVersion=.*/recommendedVersion=${NEXT}-SNAPSHOT/" gradle.properties
@@ -243,7 +243,7 @@ jobs:
               echo "::warning::A commit landed before the release build started, so the build is of $run_sha. Releasing that commit instead of $sha."
               sha="$run_sha"
             else
-              echo "::error::The release build started on $run_sha, which is not a release commit for $K, so nothing was tagged. Release number $K is skipped: run this workflow again for the next one."
+              echo "::error::The release build started on $run_sha, which is not a release commit for $K, so nothing was tagged. Check recommendedVersion on $GITHUB_REF_NAME, then run this workflow again."
               exit 1
             fi
           fi
