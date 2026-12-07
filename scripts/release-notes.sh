@@ -82,7 +82,7 @@ if (( max_chars > 0 )); then
         { n += length($0) + 1 }
         n <= max { print; next }
         /^- / { cut++ }
-        END { if (cut) printf "\n_%d more changes are not listed, to stay within the length limit for release notes._\n", cut }'
+        END { if (cut) printf "\n_%d more changes are not listed here._\n", cut }'
 else
     all_sections
 fi
