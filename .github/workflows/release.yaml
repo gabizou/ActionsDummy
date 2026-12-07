@@ -283,8 +283,17 @@ jobs:
           set -euo pipefail
           # Notes for the commit that was actually built, which can differ from the planned one
           git fetch -q origin "$GITHUB_REF_NAME"
-          # GitHub limits a release's notes to 125,000 characters
-          bash scripts/release-notes.sh "$SHA" 125000 > "$RUNNER_TEMP/notes.md"
+          # A long list is unreadable as a release description, so the description keeps the first
+          # 20,000 characters (GitHub's own limit is 125,000) and the complete list is attached as a file
+          bash scripts/release-notes.sh "$SHA" > "$RUNNER_TEMP/notes-full.md"
+          bash scripts/release-notes.sh "$SHA" 20000 > "$RUNNER_TEMP/notes.md"
+          assets=()
+          if ! cmp -s "$RUNNER_TEMP/notes-full.md" "$RUNNER_TEMP/notes.md"; then
+            file="$RUNNER_TEMP/release-notes-$TAG.md"
+            { echo "# $TAG: Minecraft $MC ($VERSION)"; echo; cat "$RUNNER_TEMP/notes-full.md"; } > "$file"
+            printf '\nThe complete list of changes is attached as `release-notes-%s.md`.\n' "$TAG" >> "$RUNNER_TEMP/notes.md"
+            assets=("$file")
+          fi
           # -f because the fetch above can bring along someone else's tag of this name; the push below
           # still refuses to replace a tag that already exists on GitHub
           git tag -f -a "$TAG" -m "Sponge $VERSION (Minecraft $MC)" "$SHA"
@@ -296,7 +305,7 @@ jobs:
           latest=false
           [[ "$(git tag -l 'v[0-9]*' --sort=-v:refname | head -1)" == "$TAG" ]] && latest=true
           if ! gh release create "$TAG" --verify-tag --latest="$latest" \
-            --title "$TAG: Minecraft $MC" --notes-file "$RUNNER_TEMP/notes.md"; then
+            --title "$TAG: Minecraft $MC" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}"; then
             echo "::error::$TAG is pushed, but creating its GitHub Release failed. Create it by hand from the tag."
             exit 1
           fi
