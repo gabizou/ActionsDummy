@@ -16,14 +16,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: allocate
         run: |
-          prefix=race-1.0.0
+          prefix=race-2.0.0
+          # Two jobs on one commit would push the same object, which git reports as up to date: both would win.
+          # A marker commit of its own per job makes every push a real ref creation
+          marker=$(git -c user.name=rc -c user.email=rc@invalid commit-tree "$GITHUB_SHA^{tree}" -p "$GITHUB_SHA" -m "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/${{ matrix.leg }}")
           list() { git ls-remote origin "refs/rc/$prefix/*" | sed 's#.*/##' | sort -n; }
           # Every leg of every run starts on the same two-minute tick, so they collide
           sleep $(( 120 - $(date +%s) % 120 ))
           for attempt in $(seq 1 40); do
             n=$(( $(list | tail -1) + 1 ))
             ref="refs/rc/$prefix/$n"
-            if ! git push --force-with-lease="$ref:" origin "$GITHUB_SHA:$ref"; then
+            if ! git push --force-with-lease="$ref:" origin "$marker:$ref"; then
               echo "LOST $n attempt $attempt"
               continue
             fi
