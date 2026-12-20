@@ -1,0 +1,43 @@
+# Throwaway: proves that concurrent jobs each get a distinct number from refs/rc/<prefix>/<n>
+name: rc race (throwaway)
+on:
+  push:
+    branches: [rc-race]
+permissions:
+  contents: write
+jobs:
+  allocate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - name: allocate
+        run: |
+          prefix=race-1.0.0
+          list() { git ls-remote origin "refs/rc/$prefix/*" | sed 's#.*/##' | sort -n; }
+          # Every leg of every run starts on the same two-minute tick, so they collide
+          sleep $(( 120 - $(date +%s) % 120 ))
+          for attempt in $(seq 1 40); do
+            n=$(( $(list | tail -1) + 1 ))
+            ref="refs/rc/$prefix/$n"
+            if ! git push --force-with-lease="$ref:" origin "$GITHUB_SHA:$ref"; then
+              echo "LOST $n attempt $attempt"
+              continue
+            fi
+            # A stale listing can re-create a pruned number, so a number only counts while it is the highest
+            all=$(list)
+            if [ "$(echo "$all" | tail -1)" != "$n" ]; then
+              git push origin ":$ref" || true
+              echo "STALE $n attempt $attempt"
+              continue
+            fi
+            for old in $all; do
+              [ "$old" -lt "$n" ] && { git push origin ":refs/rc/$prefix/$old" || true; }
+            done
+            echo "ALLOCATED $n"
+            exit 0
+          done
+          exit 1
